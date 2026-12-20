@@ -29,6 +29,9 @@ MEASURE_NEW = "New RTT periods"
 # The check method found for September 2026, the reference month
 BASELINE_CHECK = "incl unknown"
 
+# Grouping used for the reconciliation check
+RECON_KEY_COLS = ["Provider Org Code", "Commissioner Org Code", "RTT Part Type"]
+
 MONTHS = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
           "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
 
@@ -51,6 +54,42 @@ def period_key(text):
     if m:
         return f"{m.group(1)}-{m.group(2)}"
     return year_month(text)
+
+
+def reconcile_totals(df):
+    """Check each provider / commissioner / part-type group: its specialty rows should add up to its Total row.
+
+    Runs on the raw rows, before the Total rows are removed. Blank values are counted and
+    reported, not silently treated as zero.
+    """
+    is_total = df["Treatment Function Name"].str.strip() == "Total"
+    tmp = df[RECON_KEY_COLS].copy()
+    tmp["val"] = pd.to_numeric(df[TOTAL_COL], errors="coerce")
+
+    spec_rows = tmp[~is_total]
+    spec = (spec_rows.assign(val=lambda d: d["val"].fillna(0))
+            .groupby(RECON_KEY_COLS, dropna=False)["val"].sum()
+            .rename("spec_sum"))
+    tot = (tmp[is_total]
+           .groupby(RECON_KEY_COLS, dropna=False)["val"]
+           .agg(total_rows="size", total_value="first"))
+
+    g = pd.concat([spec, tot], axis=1)
+    g["total_rows"] = g["total_rows"].fillna(0).astype(int)
+    g["spec_sum"] = g["spec_sum"].fillna(0)
+    one = g["total_rows"] == 1
+    blank_total = one & g["total_value"].isna()
+    matches = one & ~blank_total & (g["spec_sum"] == g["total_value"])
+    return {
+        "recon_groups": len(g),
+        "recon_one_total": int(one.sum()),
+        "recon_no_total": int((g["total_rows"] == 0).sum()),
+        "recon_multi_total": int((g["total_rows"] > 1).sum()),
+        "recon_matched": int(matches.sum()),
+        "recon_mismatched": int((one & ~blank_total & ~matches).sum()),
+        "recon_blank_total": int(blank_total.sum()),
+        "recon_blank_specialty": int(spec_rows["val"].isna().sum()),
+    }
 
 
 def clean_month(zip_path, out_path, month):
@@ -77,6 +116,9 @@ def clean_month(zip_path, out_path, month):
         found = sorted(str(k) for k in keys)
         raise ValueError(f"Period values {found} do not match file month {month}")
     stats["period_values"] = "; ".join(sorted(keys))
+
+    # Reconciliation on the raw rows, before Total rows are removed (step 2)
+    stats.update(reconcile_totals(df))
 
     # Step 2: remove Total rows
     is_total = df["Treatment Function Name"].str.strip() == "Total"
@@ -160,6 +202,16 @@ def status_for(stats):
     reasons = []
     if stats["rows_failing"] > 0:
         reasons.append(f"{stats['rows_failing']} rows fail the check")
+    recon_problems = [
+        (stats["recon_no_total"], "groups with no Total row"),
+        (stats["recon_multi_total"], "groups with more than one Total row"),
+        (stats["recon_mismatched"], "groups mismatched"),
+        (stats["recon_blank_total"], "blank Total values"),
+        (stats["recon_blank_specialty"], "blank specialty values"),
+    ]
+    recon_text = [f"{n} {label}" for n, label in recon_problems if n]
+    if recon_text:
+        reasons.append("reconciliation: " + ", ".join(recon_text))
     if stats["check_uses"] != BASELINE_CHECK:
         reasons.append(f"check method is '{stats['check_uses']}', "
                        f"September 2026 used '{BASELINE_CHECK}'")
